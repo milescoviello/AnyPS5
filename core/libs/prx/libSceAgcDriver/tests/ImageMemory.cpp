@@ -404,6 +404,47 @@ void BoundaryRanges() {
     Clean();
 }
 
+void FailedRangeRetriedAfterRelease() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        std::array<ImageSpec, 8> halves{};
+        std::array<ImageAllocation, 8> halfAllocations{};
+        for (std::size_t index = 0; index < halves.size(); ++index) {
+            halves[index] = NewImage(MiB / 2, MiB / 2);
+            halfAllocations[index] = Take(context, halves[index]);
+            Bind(halves[index], halfAllocations[index]);
+        }
+        const auto firstBlock = MemoryOf(halfAllocations[0]);
+        Expect(mock.allocations == 1, "eight 512 KiB image ranges did not fit one 4 MiB block");
+        Drop(halves[1], halfAllocations[1]);
+        Drop(halves[3], halfAllocations[3]);
+        std::array<ImageSpec, 4> wholes{};
+        std::array<ImageAllocation, 4> wholeAllocations{};
+        for (std::size_t index = 0; index < wholes.size(); ++index) {
+            wholes[index] = NewImage(MiB, MiB);
+            wholeAllocations[index] = Take(context, wholes[index]);
+            Bind(wholes[index], wholeAllocations[index]);
+        }
+        Expect(MemoryOf(wholeAllocations[0]) != firstBlock && MemoryOf(wholeAllocations[3]) == MemoryOf(wholeAllocations[0]) && mock.allocations == 2, "four aligned 1 MiB image ranges did not fill a second block while the first had 1 MiB free in two 512 KiB holes");
+        auto half = NewImage(MiB / 2, MiB / 2);
+        auto halfAllocation = Take(context, half);
+        Bind(half, halfAllocation);
+        Expect(MemoryOf(halfAllocation) == firstBlock && mock.allocations == 2, "a 512 KiB image did not fill a hole of the block that had no aligned 1 MiB range");
+        Drop(half, halfAllocation);
+        Drop(halves[2], halfAllocations[2]);
+        auto again = NewImage(MiB, MiB);
+        auto againAllocation = Take(context, again);
+        Bind(again, againAllocation);
+        Expect(MemoryOf(againAllocation) == firstBlock && OffsetOf(againAllocation) == MiB && mock.allocations == 2, "a block that had no aligned 1 MiB range was not searched again after a release made one");
+        Drop(again, againAllocation);
+        for (std::size_t index = 0; index < wholes.size(); ++index) Drop(wholes[index], wholeAllocations[index]);
+        Drop(halves[0], halfAllocations[0]);
+        for (std::size_t index = 4; index < halves.size(); ++index) Drop(halves[index], halfAllocations[index]);
+    }
+    Clean();
+}
+
 void UnboundAllocationRollback() {
     ResetMock();
     {
@@ -1148,6 +1189,7 @@ int main(int argc, char** argv) {
         std::puts("image allocation: variable and boundary ranges");
         VariableRanges();
         BoundaryRanges();
+        FailedRangeRetriedAfterRelease();
         BlockAlignmentFallback();
         UnboundAllocationRollback();
         std::puts("image allocation: types and dedicated requirements");

@@ -821,8 +821,15 @@ ImageAllocation BufferPool::takeImageRange(const std::shared_ptr<BufferPool>& po
     const auto aligned = static_cast<std::uint32_t>(std::max(alignment, imageUnitBytes) / imageUnitBytes);
     std::lock_guard lock(imageMutex);
     for (auto* block = imageAvailable[memoryType]; block != nullptr; block = block->next) {
+        if (units >= block->failedUnits && aligned >= block->failedAlignment) continue;
         const auto first = imageRange(*block, units, aligned);
-        if (!first) continue;
+        if (!first) {
+            if (units <= block->failedUnits && aligned <= block->failedAlignment) {
+                block->failedUnits = units;
+                block->failedAlignment = aligned;
+            }
+            continue;
+        }
         if (block->retained) {
             block->retained = false;
             retainedImageSlabBytes.fetch_sub(imageBlockBytes, std::memory_order_relaxed);
@@ -964,6 +971,8 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
         markImageRange(block, first, units, false);
         block.freeUnits += units;
         block.hint = std::min(block.hint, first);
+        block.failedUnits = imageBlockUnits + 1u;
+        block.failedAlignment = ~std::uint32_t{0};
         MemoryAccounting::RetainPart(device, block.memory, static_cast<VkDeviceSize>(units) * imageUnitBytes, true);
         if (--block.allocations != 0) return;
         imageMemoryReleasedBytes += imageBlockBytes;
