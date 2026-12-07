@@ -70,7 +70,10 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
 }
 
 void PassHazards::Add(const PassAccess& access) {
-    for (const auto& [begin, end] : access.reads) reads.Insert(begin, end);
+    const auto known = static_cast<std::size_t>(std::mismatch(access.reads.begin(), access.reads.end(), addedReads.begin(), addedReads.end()).first - access.reads.begin());
+    for (const auto& [begin, end] : access.reads.subspan(known)) reads.Insert(begin, end);
+    addedReads.resize(access.reads.size());
+    std::copy(access.reads.begin() + static_cast<std::ptrdiff_t>(known), access.reads.end(), addedReads.begin() + static_cast<std::ptrdiff_t>(known));
     for (const auto& [begin, end] : access.writes) writes.Insert(begin, end);
     for (const auto& [begin, end] : access.writeOnly) writeOnly.Insert(begin, end);
     for (const auto& [image, written] : access.images) {
@@ -96,6 +99,7 @@ void PassHazards::SealWriteOnly() {
 
 void PassHazards::Clear() {
     reads.Clear();
+    addedReads.clear();
     writes.Clear();
     writeOnly.Clear();
     images.clear();

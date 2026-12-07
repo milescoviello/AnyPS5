@@ -89,6 +89,7 @@ private:
     };
     bool overlapsAny(const GuestRangeSet& set, GuestRangeList ranges) const;
     GuestRangeSet reads;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> addedReads;
     GuestRangeSet writes;
     GuestRangeSet writeOnly;
     std::unordered_map<VkImage, bool> images;

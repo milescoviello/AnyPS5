@@ -87,6 +87,64 @@ void testRanges() {
     Expect(hazards.Empty() && hazards.Check(writer.View(), true) == PassHazard::None, "a barrier clears the accesses");
 }
 
+void testRepeatedReads() {
+    PassHazards hazards;
+    hazards.BeginPass();
+    Use first;
+    first.reads = {{0x1000, 0x1100}, {0x3000, 0x3100}, {0x5000, 0x5100}};
+    hazards.Add(first.View());
+    Use second;
+    second.reads = {{0x1000, 0x1100}, {0x3000, 0x3100}, {0x7000, 0x7100}};
+    hazards.Add(second.View());
+    Use writer;
+    writer.writes = {{0x7080, 0x7090}};
+    Expect(hazards.Check(writer.View(), true) == PassHazard::WriteAfterRead, "a read after a repeated prefix is recorded");
+    writer.writes = {{0x5080, 0x5090}};
+    Expect(hazards.Check(writer.View(), true) == PassHazard::WriteAfterRead, "a read only the earlier draw made stays recorded");
+    writer.writes = {{0x3080, 0x3090}};
+    Expect(hazards.Check(writer.View(), true) == PassHazard::WriteAfterRead, "a read of the repeated prefix stays recorded");
+    hazards.Clear();
+    hazards.BeginPass();
+    hazards.Add(second.View());
+    writer.writes = {{0x1080, 0x1090}};
+    Expect(hazards.Check(writer.View(), true) == PassHazard::WriteAfterRead, "the same reads added again after a barrier are recorded again");
+}
+
+void testRepeatedReadsMatchFreshInserts() {
+    std::mt19937_64 random(0x5eed2);
+    const auto pick = [&](std::uint64_t count) { return random() % count; };
+    for (int round = 0; round < 200; ++round) {
+        PassHazards hazards;
+        GuestRangeSet reference;
+        hazards.BeginPass();
+        Ranges last;
+        for (int step = 0; step < 64; ++step) {
+            if (pick(16) == 0) {
+                hazards.Clear();
+                hazards.BeginPass();
+                reference.Clear();
+            }
+            Use use;
+            use.reads.assign(last.begin(), last.begin() + static_cast<std::ptrdiff_t>(pick(last.size() + 1)));
+            for (auto n = pick(4); n != 0; --n) {
+                const auto begin = pick(64) * 0x100;
+                use.reads.emplace_back(begin, begin + 0x40 + pick(4) * 0x40);
+            }
+            hazards.Add(use.View());
+            for (const auto& [begin, end] : use.reads) reference.Insert(begin, end);
+            last = use.reads;
+            Use writer;
+            const auto begin = pick(80) * 0x100 + pick(4) * 0x40;
+            writer.writes = {{begin, begin + 0x40}};
+            const auto expected = reference.Overlaps(begin, begin + 0x40) ? PassHazard::WriteAfterRead : PassHazard::None;
+            if (hazards.Check(writer.View(), true) != expected) {
+                Expect(false, "reads repeated from the previous draw find the same hazards as fresh inserts");
+                return;
+            }
+        }
+    }
+}
+
 void testUnknown() {
     PassHazards hazards;
     hazards.BeginPass();
@@ -371,6 +429,8 @@ void testIndexMatchesLinearScan() {
 int main() {
     testRangeSet();
     testRanges();
+    testRepeatedReads();
+    testRepeatedReadsMatchFreshInserts();
     testUnknown();
     testImages();
     testAttachments();
