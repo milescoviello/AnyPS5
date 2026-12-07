@@ -13138,6 +13138,11 @@ void verifyGcnRuntimeImageDimensions() {
     require(!offers(gatherModes, RdnaImageDimension::Dim1D, false) && !offers(gatherModes, RdnaImageDimension::Dim1DArray, false) && !offers(gatherModes, RdnaImageDimension::Dim3D, false), "GCN dimensions: a gathered image offered a dimension SPIR-V cannot gather");
     require(offers(gatherModes, RdnaImageDimension::Dim2DArray, true), "GCN dimensions: a gathered image does not offer a cube");
     expectFailure([&] { static_cast<void>(selected(gathered, gcnDescriptor(GcnType3D))); }, "incompatible with the static runtime image interface", "GCN dimensions: a gather through a 3D T# was accepted");
+    const auto gatheredVolume = gcnDescriptorValue(gcnDescriptor(GcnType3D));
+    const auto described = ResourceMaterializer::TryRuntimeImageMode(gathered, gatheredVolume, gatherModes);
+    const auto plain = ResourceMaterializer::TryRuntimeImageMode(gathered, gatheredVolume, gatherModes, false);
+    require(!described.mode.has_value() && described.detail.find("incompatible with the static runtime image interface") != std::string::npos, "GCN dimensions: the described gather through a 3D T# lost its text");
+    require(!plain.mode.has_value() && plain.reason == described.reason && plain.detail.empty(), "GCN dimensions: a gather through a 3D T# decoded without its description chose another mode or reason");
     auto loaded = image;
     loaded.read = true;
     loaded.sampledOnly = false;
