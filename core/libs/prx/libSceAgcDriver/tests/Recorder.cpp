@@ -9286,6 +9286,151 @@ void drawSnapshotEvictionTests(const Device& device) {
     Require(cache.ReusableDrawSnapshot(address, 16) == nullptr && cache.ReusableDrawSnapshot(address, 16) == nullptr, "a snapshot outlived a CPU store");
 }
 
+Context BarSnapshotContext(const Device& device) {
+    auto context = device.GetContext();
+    context.memoryPolicy.snapshotsInResizableBar = AgcDriver::Graphics::HostVisibleDeviceLocalHeapIsLargest(context.memory);
+    context.memoryPolicy.snapshotBarBytes = context.memoryPolicy.snapshotsInResizableBar ? SnapshotBarPlacedBytes() + (std::uint64_t{64} << 20u) : 0;
+    return context;
+}
+
+void barSnapshotRefreshTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto context = BarSnapshotContext(device);
+    if (!context.memoryPolicy.snapshotsInResizableBar) {
+        std::cout << "no resizable BAR: draw snapshot refresh in BAR memory not tested\n";
+        return;
+    }
+    constexpr std::size_t blockBytes = 65536;
+    void* block = WriteWatched() ? AllocateWatched(blockBytes, 65536) : nullptr;
+    if (block == nullptr) {
+        std::cout << "write watching unavailable: draw snapshot refresh in BAR memory not tested\n";
+        return;
+    }
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, blockBytes); }
+    } release{block};
+    constexpr std::size_t bytes = 256;
+    auto* guest = static_cast<std::byte*>(block);
+    for (std::size_t i = 0; i < bytes; ++i) guest[i] = static_cast<std::byte>(i);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    Recorder cache(context);
+    auto buffer = SnapshotBuffer(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (!buffer->DeviceLocal() || buffer->HostCached()) {
+        std::cout << "the snapshot buffer was not placed in BAR memory: draw snapshot refresh in BAR memory not tested\n";
+        return;
+    }
+    std::memcpy(buffer->Bytes().data(), guest, bytes);
+    const auto* kept = buffer.get();
+    cache.KeepDrawSnapshot(address, bytes, CollectWrites(address, bytes), ForgetSerial(), std::move(buffer));
+    const auto refreshed = [&](std::size_t offset, std::byte value) {
+        std::memset(guest + offset, static_cast<int>(value), 8);
+        const auto generation = CollectWrites(address, bytes);
+        const auto reused = cache.ReusableDrawSnapshot(address, bytes, Recorder::SnapshotUse::Storage, nullptr, generation);
+        return reused.get() == kept && std::memcmp(reused->Bytes().data(), guest, bytes) == 0;
+    };
+    Require(refreshed(16, std::byte{0xa5}), "the first refresh of a BAR snapshot did not match the changed guest bytes");
+    Require(refreshed(200, std::byte{0x3c}), "a later refresh of a BAR snapshot did not match the changed guest bytes");
+    Require(refreshed(bytes - 8, std::byte{0xff}), "a refresh of the last bytes of a BAR snapshot did not match the changed guest bytes");
+}
+
+void barSnapshotHeldRefreshTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto context = BarSnapshotContext(device);
+    if (!context.memoryPolicy.snapshotsInResizableBar) {
+        std::cout << "no resizable BAR: a held BAR snapshot refresh not tested\n";
+        return;
+    }
+    constexpr std::size_t blockBytes = 65536;
+    void* block = WriteWatched() ? AllocateWatched(blockBytes, 65536) : nullptr;
+    if (block == nullptr) {
+        std::cout << "write watching unavailable: a held BAR snapshot refresh not tested\n";
+        return;
+    }
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, blockBytes); }
+    } release{block};
+    constexpr std::size_t bytes = 256;
+    Recorder cache(context);
+    const auto touch = [](std::byte* at) { *static_cast<volatile std::byte*>(at) = *at; };
+    const auto heldRefresh = [&](std::size_t at, bool withHostCopy) {
+        auto* guest = static_cast<std::byte*>(block) + at;
+        const auto address = reinterpret_cast<std::uint64_t>(guest);
+        for (std::size_t i = 0; i < bytes; ++i) guest[i] = static_cast<std::byte>(i * 3 + at);
+        auto buffer = SnapshotBuffer(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        if (!buffer->DeviceLocal() || buffer->HostCached()) return true;
+        const auto generation = CollectWrites(address, bytes);
+        std::vector<std::byte> shadow(guest, guest + bytes);
+        std::memcpy(buffer->Bytes().data(), shadow.data(), bytes);
+        if (!withHostCopy) shadow.clear();
+        cache.KeepDrawSnapshot(address, bytes, generation, ForgetSerial(), buffer, Recorder::SnapshotUse::Storage, 0, 0, 0, false, std::move(shadow));
+        touch(guest);
+        const auto reused = cache.ReusableDrawSnapshot(address, bytes, Recorder::SnapshotUse::Storage, nullptr, CollectWrites(address, bytes));
+        return reused == buffer && std::memcmp(reused->Bytes().data(), guest, bytes) == 0;
+    };
+    Require(heldRefresh(0, true), "a held BAR snapshot with unchanged bytes was dropped on its first refresh");
+    Require(heldRefresh(8192, false), "a held BAR snapshot without a host copy and with unchanged bytes was dropped on its first refresh");
+}
+
+void barSnapshotWrittenBeforeKeepTests(const Device& device) {
+    using namespace AgcDriver::GuestMemory;
+    const auto context = BarSnapshotContext(device);
+    if (!context.memoryPolicy.snapshotsInResizableBar) {
+        std::cout << "no resizable BAR: a guest write before a BAR snapshot is kept not tested\n";
+        return;
+    }
+    constexpr std::size_t blockBytes = 65536;
+    void* block = WriteWatched() ? AllocateWatched(blockBytes, 65536) : nullptr;
+    if (block == nullptr) {
+        std::cout << "write watching unavailable: a guest write before a BAR snapshot is kept not tested\n";
+        return;
+    }
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, blockBytes); }
+    } release{block};
+    constexpr std::size_t bytes = 256;
+    auto* guest = static_cast<std::byte*>(block);
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    Recorder cache(context);
+    std::memset(guest, 0x11, bytes);
+    const auto generation = CollectWrites(address, bytes);
+    auto buffer = SnapshotBuffer(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+    if (!buffer->DeviceLocal() || buffer->HostCached()) {
+        std::cout << "the snapshot buffer was not placed in BAR memory: a guest write before a BAR snapshot is kept not tested\n";
+        return;
+    }
+    std::vector<std::byte> shadow(guest, guest + bytes);
+    std::memcpy(buffer->Bytes().data(), shadow.data(), bytes);
+    const auto* kept = buffer.get();
+    std::memset(guest, 0x22, bytes);
+    cache.KeepDrawSnapshot(address, bytes, generation, ForgetSerial(), std::move(buffer), Recorder::SnapshotUse::Storage, 0, 0, 0, false, std::move(shadow));
+    const auto reused = cache.ReusableDrawSnapshot(address, bytes, Recorder::SnapshotUse::Storage, nullptr, CollectWrites(address, bytes));
+    Require(reused.get() == kept && std::memcmp(reused->Bytes().data(), guest, bytes) == 0, "a guest write between filling a BAR snapshot and keeping it is missing from the reused snapshot");
+}
+
+void barSnapshotLimitTests(const Device& device) {
+    auto context = BarSnapshotContext(device);
+    if (!context.memoryPolicy.snapshotsInResizableBar) {
+        std::cout << "no resizable BAR: the BAR snapshot limit not tested\n";
+        return;
+    }
+    constexpr std::size_t bytes = std::size_t{48} << 10u;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    context.memoryPolicy.snapshotBarBytes = SnapshotBarPlacedBytes() + (std::uint64_t{64} << 10u);
+    auto first = SnapshotBuffer(context, bytes, usage);
+    if (!first->DeviceLocal()) {
+        std::cout << "the first snapshot buffer was not placed in BAR memory: the BAR snapshot limit not tested\n";
+        return;
+    }
+    const auto second = SnapshotBuffer(context, bytes, usage);
+    Require(!second->DeviceLocal(), "a snapshot buffer past the BAR snapshot limit was placed in BAR memory");
+    first.reset();
+    const auto third = SnapshotBuffer(context, bytes, usage);
+    Require(third->DeviceLocal(), "releasing a BAR snapshot buffer did not return its bytes to the BAR snapshot limit");
+}
+
 void drawSnapshotForgetTests(const Device& device) {
     using namespace AgcDriver::GuestMemory;
     constexpr std::size_t block = 65536;
@@ -26105,6 +26250,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--draw-snapshot-cap-only") {
             drawSnapshotCapTests(device, recorder);
             drawSnapshotForgetTests(device);
+            barSnapshotRefreshTests(device);
+            barSnapshotHeldRefreshTests(device);
+            barSnapshotWrittenBeforeKeepTests(device);
+            barSnapshotLimitTests(device);
             containingSnapshotTests(device);
             unwrittenSnapshotTests(device);
             drawSnapshotUploadTests(device, recorder);
@@ -26216,6 +26365,10 @@ int main(int argc, char** argv) {
         drawSnapshotCapTests(device, recorder);
         drawSnapshotEvictionTests(device);
         drawSnapshotForgetTests(device);
+        barSnapshotRefreshTests(device);
+        barSnapshotHeldRefreshTests(device);
+        barSnapshotWrittenBeforeKeepTests(device);
+        barSnapshotLimitTests(device);
         paddedVertexSnapshotTests(device);
         growingVertexCopyTests(device);
         grownVertexCopyShadowTests(device);

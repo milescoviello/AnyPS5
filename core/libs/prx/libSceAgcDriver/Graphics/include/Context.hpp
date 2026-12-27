@@ -530,6 +530,11 @@ struct Context {
         return type;
     }
 
+    VkMemoryPropertyFlags SnapshotProperties() const {
+        constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        return memoryPolicy.snapshotsInResizableBar ? host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : host;
+    }
+
     struct HeapReport {
         VkDeviceSize budget = 0;
         VkDeviceSize usage = 0;

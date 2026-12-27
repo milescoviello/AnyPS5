@@ -5026,7 +5026,7 @@ Recorder::UploadSlice Recorder::DrawUpload(std::size_t bytes) {
     const VkDeviceSize alignment = std::max<VkDeviceSize>(context.limits.minStorageBufferOffsetAlignment, 16);
     auto offset = (drawUploadUsed + alignment - 1) & ~(alignment - 1);
     if (drawUpload == nullptr || offset + bytes > drawUpload->Bytes().size()) {
-        drawUpload = std::make_shared<Buffer>(context, std::max(DrawUploadChunk, bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        drawUpload = SnapshotBuffer(context, std::max(DrawUploadChunk, bytes), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
         offset = 0;
     }
     drawUploadUsed = offset + bytes;
@@ -5172,13 +5172,31 @@ std::shared_ptr<Buffer> Recorder::containingDrawSnapshot(std::uint64_t address, 
     return {};
 }
 
+bool Recorder::ShadowedSnapshot(const Buffer& buffer) const {
+    return context.memoryPolicy.snapshotsInResizableBar && !buffer.HostCached();
+}
+
 bool Recorder::refreshDrawSnapshot(DrawSnapshot& entry, std::uint64_t address, std::size_t bytes) {
     const auto held = entry.buffer->Bytes();
     if (held.size() != bytes || bytes == 0) return false;
     const bool sole = entry.buffer.use_count() == 1;
-    const auto& differing = DifferingSnapshotSpans(held, address, entry.generation);
+    const bool shadowed = ShadowedSnapshot(*entry.buffer) && (entry.shadow.size() == bytes || sole);
+    if (shadowed && entry.shadow.size() != bytes) {
+        entry.shadow.resize(bytes);
+        std::memcpy(entry.shadow.data(), reinterpret_cast<const void*>(address), bytes);
+        std::memcpy(held.data(), entry.shadow.data(), bytes);
+        return true;
+    }
+    const auto& differing = DifferingSnapshotSpans(shadowed ? std::span<const std::byte>(entry.shadow) : std::span<const std::byte>(held), address, entry.generation);
     if (!differing.empty() && !sole) return false;
-    for (const auto& [offset, length] : differing) std::memcpy(held.data() + offset, reinterpret_cast<const void*>(address + offset), length);
+    for (const auto& [offset, length] : differing) {
+        if (!shadowed) {
+            std::memcpy(held.data() + offset, reinterpret_cast<const void*>(address + offset), length);
+            continue;
+        }
+        std::memcpy(entry.shadow.data() + offset, reinterpret_cast<const void*>(address + offset), length);
+        std::memcpy(held.data() + offset, entry.shadow.data() + offset, length);
+    }
     return true;
 }
 
@@ -5186,7 +5204,7 @@ static void OwnedDrawTraceCount(const char* name, std::uint64_t amount = 1) {
     PerformanceTrace::CountOwnedDraw(name, amount);
 }
 
-void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t forgetSerial, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from, std::uint32_t lowest, bool ownedInsertion) {
+void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::uint64_t forgetSerial, std::shared_ptr<Buffer> buffer, SnapshotUse use, std::uint32_t derived, std::size_t from, std::uint32_t lowest, bool ownedInsertion, std::vector<std::byte> shadow) {
     Require(from == 0 || (use == SnapshotUse::Vertex && from < bytes), "only a vertex snapshot starts past its address");
     const bool storage = use == SnapshotUse::Storage;
     const auto budget = storage ? DrawSnapshotBudget : DrawInputBudget;
@@ -5210,10 +5228,11 @@ void Recorder::KeepDrawSnapshot(std::uint64_t address, std::size_t bytes, std::u
         }
         eraseDrawSnapshot(victim, MirrorDrop::Budget);
     }
+    if (!storage || shadow.size() != bytes || buffer == nullptr || buffer->Bytes().size() != bytes || !ShadowedSnapshot(*buffer)) shadow.clear();
     const DrawSnapshotKey key{address, use, bytes};
     pool.recency.push_back(key);
     try {
-        drawSnapshots.emplace(key, DrawSnapshot{generation, forgetSerial, std::prev(pool.recency.end()), std::move(buffer), derived, from, lowest, nullptr});
+        drawSnapshots.emplace(key, DrawSnapshot{generation, forgetSerial, std::prev(pool.recency.end()), std::move(buffer), derived, from, lowest, nullptr, {}, std::move(shadow)});
     } catch (...) {
         pool.recency.pop_back();
         throw;

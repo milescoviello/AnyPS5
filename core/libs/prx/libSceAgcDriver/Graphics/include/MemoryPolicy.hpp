@@ -43,6 +43,8 @@ struct MemoryPolicy {
     bool residentOnlyStaging = false;
     bool stagingPoolInSystemMemory = false;
     bool importableGds = false;
+    bool snapshotsInResizableBar = false;
+    std::uint64_t snapshotBarBytes = 0;
 };
 
 using EnvironmentLookup = const char* (*)(const char*);
@@ -77,6 +79,16 @@ inline bool HostVisibleDeviceLocalHeapIsLargest(const VkPhysicalDeviceMemoryProp
         if (memory.memoryTypes[type].heapIndex == *largest && (memory.memoryTypes[type].propertyFlags & mapped) == mapped) return true;
     }
     return false;
+}
+
+inline std::uint64_t ResizableBarSnapshotBytes(const VkPhysicalDeviceMemoryProperties& memory) {
+    constexpr VkMemoryPropertyFlags mapped = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    std::uint64_t largest = 0;
+    for (std::uint32_t type = 0; type < std::min<std::uint32_t>(memory.memoryTypeCount, VK_MAX_MEMORY_TYPES); ++type) {
+        const auto heap = memory.memoryTypes[type].heapIndex;
+        if ((memory.memoryTypes[type].propertyFlags & mapped) == mapped && heap < std::min<std::uint32_t>(memory.memoryHeapCount, VK_MAX_MEMORY_HEAPS)) largest = std::max<std::uint64_t>(largest, memory.memoryHeaps[heap].size);
+    }
+    return largest / 16;
 }
 
 inline MemoryDeviceClass ClassifyMemoryDevice(const MemoryDevice& device) {
@@ -127,6 +139,8 @@ inline MemoryPolicy ChooseMemoryPolicy(const MemoryDevice& device, EnvironmentLo
     policy.residentOnlyStaging = discrete;
     policy.stagingPoolInSystemMemory = integrated;
     policy.importableGds = device.hostPointerImport && integrated;
+    policy.snapshotsInResizableBar = policy.deviceClass == MemoryDeviceClass::DiscreteResizableBar && getenv("APS5_NO_BAR_SNAPSHOTS") == nullptr;
+    policy.snapshotBarBytes = policy.snapshotsInResizableBar ? ResizableBarSnapshotBytes(device.memory) : 0;
     return policy;
 }
 

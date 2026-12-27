@@ -29,6 +29,7 @@ public:
     bool Mapped() const { return mapping != nullptr; }
     // Whether the CPU reads the mapping through its cache; reads of other host memory are very slow.
     bool HostCached() const { return (context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; }
+    bool DeviceLocal() const { return !hostPlaced && (context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0; }
     void Invalidate();
 
 private:
@@ -90,6 +91,9 @@ void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer sourc
 
 // Records a global memory barrier.
 void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess);
+
+std::shared_ptr<Buffer> SnapshotBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage);
+VkDeviceSize SnapshotBarPlacedBytes();
 
 // Resolves every DeviceFunctions entry point of the context's device (once, at device setup).
 void FillDeviceFunctions(const Context& context, DeviceFunctions& functions);

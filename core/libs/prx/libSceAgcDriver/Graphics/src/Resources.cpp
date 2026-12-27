@@ -114,6 +114,32 @@ std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context
     return buffer->ready ? buffer : nullptr;
 }
 
+namespace {
+
+std::atomic<VkDeviceSize> snapshotBarPlaced{0};
+
+}
+
+VkDeviceSize SnapshotBarPlacedBytes() {
+    return snapshotBarPlaced.load(std::memory_order_relaxed);
+}
+
+std::shared_ptr<Buffer> SnapshotBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage) {
+    const auto properties = context.SnapshotProperties();
+    if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0 && snapshotBarPlaced.load(std::memory_order_relaxed) + size <= context.memoryPolicy.snapshotBarBytes) {
+        if (auto placed = Buffer::WithinDeviceLocalHeadroom(context, size, usage, properties)) {
+            if (!placed->DeviceLocal()) return placed;
+            snapshotBarPlaced.fetch_add(size, std::memory_order_relaxed);
+            auto* raw = placed.get();
+            return std::shared_ptr<Buffer>(raw, [held = std::move(placed), size](Buffer*) mutable {
+                held.reset();
+                snapshotBarPlaced.fetch_sub(size, std::memory_order_relaxed);
+            });
+        }
+    }
+    return std::make_shared<Buffer>(context, size, usage);
+}
+
 Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
     Require(size != 0, "zero-sized GPU buffer");
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;

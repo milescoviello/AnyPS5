@@ -123,6 +123,8 @@ MemoryPolicy Expected(MemoryDeviceClass deviceClass, bool inPlace, std::size_t b
     policy.residentOnlyStaging = stridedSwept;
     policy.stagingPoolInSystemMemory = systemPool;
     policy.importableGds = gds;
+    policy.snapshotsInResizableBar = deviceClass == MemoryDeviceClass::DiscreteResizableBar;
+    policy.snapshotBarBytes = policy.snapshotsInResizableBar ? GiB : 0;
     return policy;
 }
 
@@ -158,6 +160,8 @@ void Check(const char* name, const MemoryPolicy& got, const MemoryPolicy& want) 
     mismatch("residentOnlyStaging", got.residentOnlyStaging, want.residentOnlyStaging);
     mismatch("stagingPoolInSystemMemory", got.stagingPoolInSystemMemory, want.stagingPoolInSystemMemory);
     mismatch("importableGds", got.importableGds, want.importableGds);
+    mismatch("snapshotsInResizableBar", got.snapshotsInResizableBar, want.snapshotsInResizableBar);
+    mismatch("snapshotBarBytes", got.snapshotBarBytes, want.snapshotBarBytes);
 }
 
 void DeviceClasses() {
@@ -295,6 +299,34 @@ void ResidentBudgets() {
     check("an APS5_RESIDENT_BUDGET_MIB past 64 bits", "18446744073709551616", 256 * MiB);
 }
 
+void BarSnapshotOverrides() {
+    const auto radv = Device(VK_DRIVER_ID_MESA_RADV, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, false, true, false, ResizableBarMemory());
+    const auto nvidiaLinux = Device(VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, false, true, false, ResizableBarMemory());
+    const std::pair<const char*, const char*> none[]{{"APS5_NO_BAR_SNAPSHOTS", "1"}};
+    const std::pair<const char*, const char*> empty[]{{"APS5_NO_BAR_SNAPSHOTS", ""}};
+    auto radvWithout = DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, true, 0, false);
+    radvWithout.snapshotsInResizableBar = false;
+    radvWithout.snapshotBarBytes = 0;
+    auto nvidiaWithout = DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, false, 1024, true);
+    nvidiaWithout.snapshotsInResizableBar = false;
+    nvidiaWithout.snapshotBarBytes = 0;
+    Check("APS5_NO_BAR_SNAPSHOTS on RADV with resizable BAR", ChooseWith(radv, none), radvWithout);
+    Check("an empty APS5_NO_BAR_SNAPSHOTS on RADV with resizable BAR", ChooseWith(radv, empty), radvWithout);
+    Check("APS5_NO_BAR_SNAPSHOTS on NVIDIA with resizable BAR on Linux", ChooseWith(nvidiaLinux, none), nvidiaWithout);
+    Check("RADV with resizable BAR keeps snapshots in BAR memory", ChooseMemoryPolicy(radv, EmptyEnvironment), DiscreteDecisions(MemoryDeviceClass::DiscreteResizableBar, true, 0, false));
+    VkPhysicalDeviceMemoryProperties eightGiB{};
+    AddHeap(eightGiB, 8 * GiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT);
+    AddHeap(eightGiB, 32 * GiB, 0);
+    AddType(eightGiB, DeviceLocal, 0);
+    AddType(eightGiB, HostVisible, 1);
+    AddType(eightGiB, DeviceLocal | HostVisible, 0);
+    const auto limit = ChooseMemoryPolicy(Device(VK_DRIVER_ID_MESA_RADV, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, false, true, false, eightGiB), EmptyEnvironment).snapshotBarBytes;
+    if (limit != 512 * MiB) {
+        std::fprintf(stderr, "an 8 GiB resizable BAR got a %llu byte snapshot limit, expected 512 MiB\n", static_cast<unsigned long long>(limit));
+        ++failures;
+    }
+}
+
 void ClassificationEdges() {
     VkPhysicalDeviceMemoryProperties empty{};
     if (ClassifyMemoryDevice(Device(VK_DRIVER_ID_AMD_PROPRIETARY, VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, true, true, false, empty)) != MemoryDeviceClass::Discrete) {
@@ -338,6 +370,7 @@ int main() {
     DrawInputOverrides();
     WrittenShadowOverrides();
     ResidentBudgets();
+    BarSnapshotOverrides();
     ClassificationEdges();
     return failures == 0 ? 0 : 1;
 }

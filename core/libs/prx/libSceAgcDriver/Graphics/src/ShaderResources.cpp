@@ -10209,10 +10209,17 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                 buffer = recorder.ReusableDrawSnapshot(begin, bytes, Recorder::SnapshotUse::Storage, nullptr, generation, &offset);
                 if (buffer == nullptr) {
                     const auto proof = owned && generation == 0 ? recorder.ArmOwnedDrawInput(begin, bytes, Recorder::SnapshotUse::Storage) : Recorder::OwnedDrawInputProof{};
-                    buffer = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-                    std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
+                    buffer = SnapshotBuffer(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+                    std::vector<std::byte> shadow;
+                    if (!(owned && generation == 0) && recorder.ShadowedSnapshot(*buffer)) {
+                        const auto* guest = reinterpret_cast<const std::byte*>(begin);
+                        shadow.assign(guest, guest + bytes);
+                        std::memcpy(buffer->Bytes().data(), shadow.data(), bytes);
+                    } else {
+                        std::memcpy(buffer->Bytes().data(), reinterpret_cast<const void*>(begin), bytes);
+                    }
                     if (owned && generation == 0) recorder.KeepOwnedDrawInput(begin, bytes, proof, buffer, Recorder::SnapshotUse::Storage, 0);
-                    else recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer);
+                    else recorder.KeepDrawSnapshot(begin, bytes, generation, forgetSerial, buffer, Recorder::SnapshotUse::Storage, 0, 0, 0, false, std::move(shadow));
                 }
             }
             if (GuestMemory::TrackerGeneration() != stamp[0]) stamped = false;
